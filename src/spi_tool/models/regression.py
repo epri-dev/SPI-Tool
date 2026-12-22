@@ -519,7 +519,7 @@ class TimeseriesPredictionModel(param.Parameterized):
     subset_start_date = param.Date(default=pd.Timestamp("2028-01-01"))
     subset_end_date = param.Date(default=pd.Timestamp("2028-12-31"))
 
-    shift = param.Boolean(default=True)
+    shift = param.Boolean(default=False)
 
     def __init__(self, **params):
         super().__init__(**params)
@@ -571,57 +571,18 @@ class TimeseriesPredictionModel(param.Parameterized):
         )
 
     def _calculate_indices_x_y(self):
-        processed_df, use_day_type, use_month, regression_kind, regression_y_term = (
+        pairs = regression_core.group_regression_pairs(
             self.processed_df,
-            self.use_day_type,
-            self.use_month,
-            self.regression_kind,
-            self.regression_y_term,
+            regression_kind=self.regression_kind,
+            regression_y_term=self.regression_y_term,
+            use_day_type=self.use_day_type,
+            use_month=self.use_month,
         )
-
-        indices = []
-        xs = []
-        ys = []
-        if use_day_type and use_month:
-            for month in range(1, 13):
-                month_str = calendar.month_abbr[month]
-                for day_type in ["Weekday", "Weekend"]:
-                    df = processed_df.query(
-                        "day_type == @day_type and month == @month_str"
-                    )
-                    i = f"{day_type}-{month_str}"
-                    x = df[f"{regression_kind}_values"].values
-                    y = df[f"{regression_kind}_{regression_y_term}_values"].values
-                    xs.append(x)
-                    ys.append(y)
-                    indices.append(i)
-        elif use_day_type:
-            for day_type in ["Weekday", "Weekend"]:
-                df = processed_df.query("day_type == @day_type")
-                i = day_type
-                x = df[f"{regression_kind}_values"].values
-                y = df[f"{regression_kind}_{regression_y_term}_values"].values
-                xs.append(x)
-                ys.append(y)
-                indices.append(i)
-        elif self.use_month:
-            for month in range(1, 13):
-                month_str = calendar.month_abbr[month]
-                df = processed_df.query("month == @month_str")
-                i = month_str
-                x = df[f"{regression_kind}_values"].values
-                y = df[f"{regression_kind}_{regression_y_term}_values"].values
-                xs.append(x)
-                ys.append(y)
-                indices.append(i)
-        else:
-            x = processed_df[f"{regression_kind}_values"].values
-            y = processed_df[f"{regression_kind}_{regression_y_term}_values"].values
-            xs.append(x)
-            ys.append(y)
-            indices.append("all")
-
-        return indices, xs, ys
+        return (
+            list(pairs),
+            [x for x, _ in pairs.values()],
+            [y for _, y in pairs.values()],
+        )
 
     @param.depends("processed_df", "regression_kind", watch=True)
     def _update_prediction_df(self):
@@ -997,12 +958,12 @@ class TimeseriesPredictionModel(param.Parameterized):
         # Collect handles and labels from the first three axes
         handles, labels = [], []
         for ax in axs[1:4]:
-            h, l = ax.get_legend_handles_labels()
-            handles.extend(h)
-            labels.extend(l)
-            l = ax.get_legend()
-            if l is not None:
-                l.remove()
+            axis_handles, axis_labels = ax.get_legend_handles_labels()
+            handles.extend(axis_handles)
+            labels.extend(axis_labels)
+            legend = ax.get_legend()
+            if legend is not None:
+                legend.remove()
 
         # Place the legend in the fourth axis
         axs[4].legend(handles, labels, loc="center")
@@ -1114,9 +1075,7 @@ class TimeseriesPredictionModel(param.Parameterized):
         ax = axs
 
         # make a bar plot of the prediction_df where each row is a bar
-        self.prediction_df.assign(
-            long_run_mean=lambda df: -1 * df["long_run_mean"]
-        ).plot.bar(
+        self.prediction_df.plot.bar(
             y="long_run_mean",
             ax=ax,
             color="blue",
@@ -1125,9 +1084,7 @@ class TimeseriesPredictionModel(param.Parameterized):
             capsize=5,
             legend=False,
         )
-        ax.set_title(
-            "Long Run Mean and Standard Error of the Residuals of the Regression"
-        )
+        ax.set_title("Fixed-group equilibrium and residual SD on the fitted scale")
 
         return fig
 
@@ -1158,9 +1115,9 @@ class TimeseriesPredictionModel(param.Parameterized):
             axs[i].set_title(f"{idx}")
 
             if i // n_cols == n_rows - 1:
-                axs[i].set_xlabel(f"{self.regression_kind} values")
+                axs[i].set_xlabel(f"{self.regression_kind} lagged value (t-1)")
             if i % n_cols == 0:
-                axs[i].set_ylabel(f"{self.regression_kind} {self.regression_y_term}")
+                axs[i].set_ylabel(f"{self.regression_kind} current value (t)")
 
         for i in range(n_plots, len(axs)):
             axs[i].axis("off")
@@ -1298,19 +1255,23 @@ class TimeseriesPredictionModel(param.Parameterized):
 
             $$\text{steyx} = S = \sqrt{\frac{\sum{(y - \hat{y})^2}}{n - 2}}$$
 
-            $$\text{mean reversion} = \theta = \( 1 - \varphi \) = -\text{slope}$$
+            $$\theta = 1 - \varphi = 1 - \text{slope}$$
 
-            $$\text{long run mean} = \mu = \frac{\text{intercept}}{-\text{slope}}$$
+            $$\mu = \frac{\text{intercept}}{1 - \text{slope}}, \qquad |\varphi| < 1$$
 
             $$\text{volatility} = \left|\frac{S}{ \mu } \times 100\right|$$
 
-            The AR(1) process used is:
+            Each row describes one group with its coefficients held fixed.
+            The mean is undefined when $$|\varphi|\ge 1$$. Relative volatility
+            is undefined when the mean is zero or undefined.
 
-            $$y_t = \mu \cdot \( 1 - \varphi \) + \varphi \cdot y_{t - 1} + S \cdot Z_t$$
+            With a stationary fit, the daily update is
+
+            $$y_t = \mu \cdot (1 - \varphi) + \varphi \cdot y_{t - 1} + S \cdot Z_t$$
 
             and can be rewritten as:
 
-            $$y_t = \mu \cdot \theta + \( 1 - \theta \) \cdot y_{t - 1} + S \cdot Z_t$$
+            $$y_t = \mu \cdot \theta + (1 - \theta) \cdot y_{t - 1} + S \cdot Z_t$$
 
             where:
 
@@ -1325,19 +1286,24 @@ class TimeseriesPredictionModel(param.Parameterized):
 
             $$\text{steyx} = S = \sqrt{\frac{\sum{(y - \hat{y})^2}}{n - 2}}$$
 
-            $$\text{mean reversion} = \theta = \( 1 - \varphi \) = -\text{slope}$$
+            $$\theta = 1 - \varphi = 1 - \text{slope}$$
 
-            $$\text{long run mean} = \mu = \frac{\text{intercept}}{-\text{slope}}$$
+            $$\mu = \frac{\text{intercept}}{1 - \text{slope}}, \qquad |\varphi| < 1$$
 
             $$\text{volatility} = \left|\frac{S}{ \mu } \times 100\right|$$
 
-            The lognormal AR(1) process used is:
+            These statistics describe log values, including the mean and the
+            residual standard deviation. Each row holds one group's coefficients
+            fixed. The log mean is undefined when $$|\varphi|\ge 1$$. Relative
+            volatility is undefined when the log mean is zero or undefined.
 
-            $$\ln(y_t) = \mu \cdot \( 1 - \varphi \) + \varphi \cdot \ln(y_{t - 1}) + S \cdot Z_t$$
+            With a stationary fit, the daily update is
+
+            $$\ln(y_t) = \mu \cdot (1 - \varphi) + \varphi \cdot \ln(y_{t - 1}) + S \cdot Z_t$$
 
             and can be rewritten as:
 
-            $$\ln(y_t) = \mu \cdot \theta + \( 1 - \theta \) \cdot \ln(y_{t - 1}) + S \cdot Z_t$$
+            $$\ln(y_t) = \mu \cdot \theta + (1 - \theta) \cdot \ln(y_{t - 1}) + S \cdot Z_t$$
 
             where:
 
@@ -1829,7 +1795,7 @@ In this regression, the explanatory variable is daily load, and the response var
 
 ## Sample Generation Parameters
 
-Below is a table of sample generation parameters: slope, intercept, standard deviation of the residuals, mean reversion rate, long-run mean, and volatility. Mean reversion rate, long-run mean, and volatility are parameters used to generate the probabilistic samples, as described in the next section of this guide.
+The simulator uses the fitted intercept, slope and residual standard deviation. The table also reports derived measures of mean reversion, equilibrium and relative volatility. By default each transition is grouped by the day being simulated.
 
 Load patterns (and the behaviors of other IRP inputs, like natural gas price) often vary by season and day of the week. For instance, load may be higher in the summer than in the spring and fall. To capture these differences, separate mean reverting processes can be fit for each month and day of the week (classified here as weekdays or weekends). The “index” column in the table below identifies these temporal groupings. Users can enable or disable these groupings based on the patterns in the historical data for their own system.
 """,
@@ -1896,16 +1862,16 @@ where:
 
 - $$x_{t}$$ is the value of the time series at time $$t$$
 - $$x_{t-1}$$ is the value of the time series at time $$t-1$$
-- $$\theta$$ is the mean reversion parameter ($$-\alpha$$)
-- $$\mu$$ is the long-run mean of the process
-- $$\sigma$$ is standard error of the regression
-- $$Z_t$$ is a standard normal sample from [-1, 1]
+- $$\theta = 1 - \varphi$$ is the daily adjustment coefficient for slope $$\varphi$$
+- $$\mu$$ is the stationary mean for fixed coefficients when $$|\varphi| < 1$$
+- $$\sigma$$ is the estimated standard deviation of the regression residuals
+- $$Z_t$$ is an independent standard normal draw with mean zero and variance one
 
 For the lognormal mean-reverting process, the equation is:
 
-$$ln(x_{t+1}) - ln(x_t) = - \theta \cdot ln(x_t) + \theta \cdot \mu + \sigma \cdot Z_t$$
+$$\ln(x_t) = (1-\theta)\ln(x_{t-1}) + \theta\mu + \sigma Z_t$$
 
-The parameters $$\theta$$, $$\mu$$ and $$\sigma$$ can be calculated by performing a regression of $$x_t$$  against $$x_{t+1}-x_t$$.
+SPI-Tool regresses the current value on the previous day's value. For the lognormal model both values are natural logarithms, so the equilibrium is on the log scale.
 
                 """,
                 max_width=800,
@@ -1916,7 +1882,7 @@ The parameters $$\theta$$, $$\mu$$ and $$\sigma$$ can be calculated by performin
             ),
             pn.pane.Markdown(
                 r"""
-The slope of the regression line is equal to $$-\theta$$, the intercept is equal to $$\theta \times \mu$$, and the standard deviation of the residuals is equal to $$\sigma$$.
+In a regression of changes on lagged values the slope would be $$-\theta$$. SPI-Tool fits levels on the chosen scale, so the reported slope is $$\varphi = 1-\theta$$ and the intercept is $$\theta\mu$$ for a stationary group.
 
 Using the parameters calculated from the regression, the mean-reverting process is simulated to generate the probabilistic samples. The figure below shows the historical load data and the probabilistic samples generated by the mean-reverting process.
 

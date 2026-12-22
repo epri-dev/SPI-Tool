@@ -23,7 +23,8 @@ class RegressionConfig:
     regression_y_term: str = "lag_1"
     use_day_type: bool = False
     use_month: bool = False
-    shift: bool = True
+    # Assign each pair to the target day by default. True uses the lag day.
+    shift: bool = False
     end_date: pd.Timestamp | date | datetime | None = None
     random_seed: int = 42
     n_samples: int = 10
@@ -76,9 +77,18 @@ def linear_regression(x: np.ndarray, y: np.ndarray) -> dict[str, float]:
     y_predictions = intercept + slope * x
 
     steyx = np.sqrt(np.sum((y - y_predictions) ** 2) / (len(y) - 2))
-    mean_reversion = -float(slope)
-    long_run_mean = float(intercept / -slope)
-    volatility = abs(float((steyx / long_run_mean) * 100))
+    # Fit y_t = a + b * y_{t-1} + error. In differences the slope is b - 1.
+    mean_reversion = 1.0 - float(slope)
+    # This is a fixed point for one parameter set, on the fitted scale.
+    # For a nonstationary fit retain the coefficients but omit the equilibrium.
+    long_run_mean = (
+        float(intercept / mean_reversion) if abs(slope) < 1 else float("nan")
+    )
+    volatility = (
+        abs(float(100.0 * steyx / long_run_mean))
+        if np.isfinite(long_run_mean) and long_run_mean != 0
+        else float("nan")
+    )
 
     return {
         "slope": slope,
@@ -167,7 +177,7 @@ def prepare_regression_dataframe(
     label: str = "Load",
     use_day_type: bool = False,
     use_month: bool = False,
-    shift: bool = True,
+    shift: bool = False,
 ) -> pd.DataFrame:
     normalized_label = label.lower()
     if normalized_label not in input_df.columns:
@@ -245,9 +255,10 @@ def group_regression_pairs(
         else:
             group_df = processed_df.query("parameter_index == @index")
 
+        # The lag was computed on the complete daily series, before grouping.
         grouped_pairs[index] = (
-            group_df[f"{regression_kind}_values"].values,
             group_df[f"{regression_kind}_{regression_y_term}_values"].values,
+            group_df[f"{regression_kind}_values"].values,
         )
     return grouped_pairs
 
@@ -362,15 +373,19 @@ def generate_regression_samples(
     )
 
     output_df = pd.DataFrame(data={"date": output_dates}).set_index("date")
+    # Use the same calendar key here and in prepare_regression_dataframe.
+    parameter_dates = (
+        output_dates - pd.DateOffset(days=1) if config.shift else output_dates
+    )
     predictions = [
         fit_result.predictions_by_index[
             resolve_prediction_index(
-                output_date,
+                parameter_date,
                 use_day_type=config.use_day_type,
                 use_month=config.use_month,
             )
         ]
-        for output_date in output_dates
+        for parameter_date in parameter_dates
     ]
 
     long_run_mean = input_df[config.normalized_label].mean()

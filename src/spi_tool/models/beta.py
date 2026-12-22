@@ -806,24 +806,6 @@ class BetaManual(pn.viewable.Viewer):
                 self.output_data.param.beta, start=1, step=0.5, sizing_mode=None
             ),
         )
-        scenario_bound_1_select = pn.Row(
-            pn.widgets.TooltipIcon(
-                value="Select first scenario.",
-                sizing_mode=None,
-            ),
-            pn.widgets.Select.from_param(
-                self.output_data.param.scenario_bound_1, sizing_mode=None
-            ),
-        )
-        scenario_bound_2_select = pn.Row(
-            pn.widgets.TooltipIcon(
-                value="Select second scenario.",
-                sizing_mode=None,
-            ),
-            pn.widgets.Select.from_param(
-                self.output_data.param.scenario_bound_2, sizing_mode=None
-            ),
-        )
 
         n_samples_input = pn.Row(
             pn.widgets.TooltipIcon(

@@ -1,8 +1,7 @@
-print("Launching SPI-Tool dashboard...")
-
 from spi_tool.cli import cli
 from spi_tool.ui import create_app
 
+print("Launching SPI-Tool dashboard...")
 create_app().servable()
 
 if __name__ == "__main__":
